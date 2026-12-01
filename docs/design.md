@@ -45,3 +45,62 @@
 - History is kept indefinitely and partitioned monthly. A retention window would let us archive.
 - Salesforce accepts the portal's values. A rejected value stays in history and the portal shows what Salesforce holds.
 - The client approves a dedicated canary record in Salesforce. Without it, silence detection is weaker.
+
+## 2. Systems, who calls whom, boundary, interfaces
+
+**Boundary**
+
+Salesforce and the portal talk only over the public internet using HTTPS. Each keeps its own database. Sales users touch only Salesforce, finance and customer-success users touch only the portal. The 100/s cap applies to our calls to Salesforce, and we run at 70/s. Webhooks coming in are outside the cap.
+
+```
+Sales user                        Finance / CS user
+    |                                    |
+    v                                    v
+Salesforce                         Portal (portal_api)
+(own database)                           |
+    |                                    | apply_portal_field / create_record
+    |  (A) HTTPS webhook                 v
+    +--------------------------->  Webhook endpoint        Postgres
+                                         |                  (record, field_state,
+                                         | insert only       field_history, outbox ...)
+                                         v                       ^   ^
+                                       inbox -------------------+   |
+                                         |                          |
+                                         v                          |
+                                    Sync worker: inbound loop ------+
+                                         (apply_sf_field)           |
+                                                                    |
+    <---------------------------  Sync worker: sender loop --------+
+       (B) HTTPS record API         (also runs catch-up)
+       create / update / read
+```
+
+**Services**
+
+Two services, built from one repo and one image with a run-mode flag. A single service would let one poison event stop the acks and lose events Salesforce is not retrying, so the endpoint is kept apart from apply.
+
+- Webhook endpoint: verifies the signature and shape, inserts into `inbox` and `inbox_dedupe` in one transaction, then returns 200. It never applies anything.
+- Sync worker: an inbound loop that applies inbox rows through `apply_sf_field`, and a sender loop that drains `outbox` and `repair_outbox` and runs catch-up. The two loops use separate database roles.
+- No application role writes `customer`, `contact`, or the values and history in `field_state` and `field_history` directly. The only writers are `apply_sf_field` and `apply_portal_field` (with `create_record` and `write_gap` under the same owners). The sender keeps column-level grants for push bookkeeping only (`pushed_version`, `sf_value`, `sf_id`, `sf_create_state`, system history rows), which never change a field's value.
+
+The only thing crossing from endpoint to worker is the `inbox` row, with its dedupe row written in the same transaction. The endpoint keeps acking while the worker is down, so the lag alert on oldest pending age is what exposes a stopped worker.
+
+**Interface: Salesforce to us**
+
+- HTTPS POST per event: `eventId`, `recordId`, `objectType`, `occurredAt`, `changedBy`, `changedFields`. Changed fields only, and a null value means clear.
+- Our response: 200 once the row is durably stored, including for duplicates. 4xx for a bad signature or shape. 5xx if the insert fails, so Salesforce retries.
+- Signature or mTLS is an assumption.
+
+**Interface: us to Salesforce**
+
+- Create and update, one record per call. An update carries only the fields we won.
+- Changed-since query, 2,000 records per page, and a get-by-id or lookup by external id. Both are assumptions beyond the brief's create and update.
+- A canary update once a minute.
+- Offset samples: a cheap read every 5 s is an assumption, as is a server time on its response. The fallback is sampling from normal write responses, with the same 0.5 s truncation correction. That gives fewer samples in a quiet hour, so a real clock step takes longer to accept. If the echo carries the write time, the canary adds one sample a minute.
+- All calls go through one rate limiter. A 429 slows us down and the work stays queued.
+
+**Interface: portal**
+
+- Save an edit: `recordId`, `objectType`, `changedFields`. The actor comes from the authenticated session and the time is taken on the server after the row lock, so neither is accepted from the client.
+- Create a record: the portal mints the UUID, and the call returns once the rows and the outbox entry are committed, without waiting for Salesforce.
+- Reads come from the typed `customer` and `contact` tables only.
