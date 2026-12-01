@@ -140,8 +140,6 @@ Risk decides the order. The conflict rule comes first among the rules because ev
 - Only `apply_sf_field` and `apply_portal_field` (with `create_record` and `write_gap` under the same owners) write these tables.
 - Grants that matter: `sf_apply_owner` has SELECT and DELETE on `outbox` and no INSERT or UPDATE on `outbox` or `repair_outbox`. `portal_apply_owner` has INSERT and UPDATE on `outbox`, and UPDATE on `field_state` limited to columns that exclude `sf_occurred_at`, which only `apply_sf_field` writes. Only the sender writes `repair_outbox`. So the inbound path cannot enqueue a push, even if its code is wrong.
 
-Other assumptions
-
 **Tables**
 
 | Table | Columns | Keys and indexes |
