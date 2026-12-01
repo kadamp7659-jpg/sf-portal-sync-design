@@ -90,3 +90,49 @@ Several workers: claim with FOR UPDATE SKIP LOCKED inside the apply transaction,
 
 Retention: partition inbox daily, keep 7 days, drop a partition only when it has no pending rows. Alert if fewer than 2 future partitions exist.
 
+
+
+
+
+Data model and role split
+
+
+
+Tables: record, customer, contact, field\_state, field\_history, inbox, inbox\_dedupe, inbox\_dead, outbox, repair\_outbox, push\_ledger, record\_lease, offset\_samples, offset\_state, sync\_cursor, user\_map.
+
+
+
+One source of truth: the current value of a field lives only in the typed column on customer or contact. field\_state holds metadata only (ts, source, actor, version, pushed\_version, last\_event\_id) plus sf\_value, the last value Salesforce confirmed. field\_history is an append-only log and is never read for the current value.
+
+
+
+Writers: no application role writes the typed tables, field\_state, field\_history or record directly. Two SECURITY DEFINER functions are the only writers: apply\_portal\_field and apply\_sf\_field. Each locks the field\_state row, runs the conflict rule, and writes value, metadata and history in one transaction.
+
+
+
+Function owners are split so the inbound path cannot enqueue a push, even if its code is wrong:
+
+\- sf\_apply\_owner owns apply\_sf\_field and write\_gap. It gets DELETE and SELECT on outbox (to cancel a pending push when Salesforce wins), and INSERT on record, typed tables, field\_state and field\_history for first-sight creates. No INSERT or UPDATE on outbox or repair\_outbox.
+
+\- portal\_apply\_owner owns apply\_portal\_field and create\_record. It gets INSERT and UPDATE on outbox. No DELETE.
+
+\- Both are NOLOGIN with a fixed search\_path, EXECUTE revoked from PUBLIC, no triggers or rules on the protected tables.
+
+\- Deploy-time catalog check using has\_column\_privilege: INSERT on outbox only for portal\_apply\_owner, and sender limited to UPDATE on attempts, next\_attempt\_at and sent\_version. A denial test as inbound\_worker (INSERT into outbox must fail) and a behavior test on the outbox row count.
+
+
+
+Outbox: one row per (record, field), no payload. The sender reads the current value at send time, so a stale value can never be sent. A newer edit upserts the same row. One in-flight call per record through a lease with a 15 s expiry.
+
+
+
+Create: one outbox row (record, \_\_create\_\_) carrying every field at its current version. Field rows wait until sf\_create\_state is created. A contact's create waits until its parent has an sf\_id. A timed-out create is marked unknown and looked up by external id before any retry (assumption).
+
+
+
+Crash safety: the outbox row commits with field\_state, so a crash before the call is safe. sent\_version is stored so the compare-and-set after the call has something to compare against.
+
+
+
+Scale: about 22.5M field\_state rows. field\_history grows about 3.5M rows a day, so it is partitioned monthly. Raw offset samples stay in memory, only per-minute rollups are stored.
+
