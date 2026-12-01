@@ -228,3 +228,25 @@ Outbound drain (portal-originated):
 
 Order after an outage: catch-up reads first, then drain, so we never overwrite Salesforce edits we did not hear about. Before each backlog send the per-field check runs again, and entries that catch-up made stale are dropped. Live edits go first in the queue so the 30 s target holds while the backlog drains. If Salesforce returns 429, we slow down and keep the work.
 
+
+
+
+
+Monitoring: three numbers
+
+
+
+1\) Oldest pending inbox age (now minus received\_at on pending inbox rows). Warn at 10 s, call someone at 20 s for 30 s running. A 200 only means the event is stored, so this age is the only proof the apply side keeps up. 20 s leaves 10 s of the 30 s target for Salesforce delivery and the page load.
+
+
+
+2\) Oldest live-lane outbox age (now minus enqueued\_at on live-lane outbox rows), counted only while Salesforce is reachable (more than 50 percent of calls succeeded in the last 60 s). Warn at 10 s, call at 20 s for 30 s running. It tracks the lanes and the 70/s budget: a breach with Salesforce up means the budget is exhausted or a lease is stuck. During a real outage a separate page on API failure rate takes over, and the backlog gets a drain ETA of backlog / (70 minus live rate) to compare with the planned 144 minutes, with no page.
+
+
+
+3\) Consecutive canary echo misses. Every 60 s the sender updates a dedicated canary record and expects its echo in the inbox within 10 s. Warn at 1 miss, call at 3 misses (180 s). It catches the case the other two cannot see: Salesforce stops sending webhooks, the inbox is empty and everything looks healthy. The canary page only counts while the sender is alive and the API is succeeding, because during an outage the canary fails for a known reason. At 3 misses the response is to run the changed-since catch-up from sync\_cursor. Detection time of up to 180 s for a webhook gap is accepted, because webhooks are best effort and the catch-up path exists for this. The canary record needs client approval (assumption).
+
+
+
+Other pages, set earlier: any dead inbox row; any pending row with attempts at 3 or more (warn) and 10 or more (call), or more than 1 percent of rows in the last 5 minutes needing a second attempt; fewer than 2 future inbox partitions; no webhook received for 60 s in business hours; offset estimate moving more than 5 s; a create row older than 10 minutes whose parent has no sf\_id.
+
