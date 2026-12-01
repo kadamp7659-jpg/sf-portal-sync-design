@@ -186,11 +186,17 @@ Queue ordering: outbox rows are pointers, and a field is in exactly one lane. A 
 
 
 
+
+
 Outage: 6 hours
 
 
 
-Assumptions: 40 edits/s at peak, 20/s from Salesforce and 20/s from the portal. Working budget is 70 of the 100 requests/s. Outage is 21,600 s.
+Assumptions: 40 edits/s at peak, 20/s from Salesforce and 20/s from the portal. Working budget is 70 of the 100 requests/s, leaving 30 for retries, throttling and probes. Outage is 6 x 3,600 = 21,600 s.
+
+
+
+What is on disk: pending pushes are outbox rows in Postgres, one per (record, field), with no payload. They survive a restart of the sender. The catch-up position is stored in sync\_cursor in Salesforce time. Webhooks Salesforce failed to deliver may never arrive, so we do not rely on them to recover.
 
 
 
@@ -202,7 +208,7 @@ Catch-up reads (Salesforce-originated edits only):
 
 \- Spare capacity while live portal edits continue: 70 - 20 = 50/s
 
-\- Time: 216 / 50 = 4.3 s. Applying 432,000 rows at 5,000/s is 86 s.
+\- Time: 216 / 50 = 4.3 s. Applying 432,000 rows at 5,000/s is 86 s, about 1.4 min, overlapping the reads.
 
 \- Cost: only the final value per field is recovered. Intermediate Salesforce edits during the outage are lost, and a history\_gap row records the window.
 
@@ -216,9 +222,9 @@ Outbound drain (portal-originated):
 
 \- Drain: 432,000 / 50 = 8,640 s = 144 minutes
 
-\- At the full cap: 100 - 20 = 80/s gives 5,400 s = 90 minutes, which leaves no room for retries or 429s
+\- At the full cap: 100 - 20 = 80/s gives 432,000 / 80 = 5,400 s = 90 minutes. That is the floor, with no room for retries or 429s, so we plan on 144 minutes.
 
 
 
-Order after an outage: catch-up reads first, then drain, so we never overwrite Salesforce edits we did not hear about. Live edits go first in the queue so the 30 s target holds while the backlog drains. Pending calls are rows in Postgres, so they survive a restart.
+Order after an outage: catch-up reads first, then drain, so we never overwrite Salesforce edits we did not hear about. Before each backlog send the per-field check runs again, and entries that catch-up made stale are dropped. Live edits go first in the queue so the 30 s target holds while the backlog drains. If Salesforce returns 429, we slow down and keep the work.
 
