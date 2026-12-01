@@ -26,9 +26,7 @@
    - If not: a create that times out and is retried can make a duplicate Salesforce record, and we can detect it but not merge it.
 
 6. **Does our own API write come back as a webhook, and can we recognize it?**
-   - Assumption: yes, with `changedBy` set to a dedicated integration user, and the echo also matches our push ledger.
-   - If echoes are not sent: the ledger match is never used and the canary has no echo to wait for.
-
+   - Assumption: yes. Our own writes are recognized by the push ledger alone. A `changedBy` set to a dedicated integration user is used only for a log flag, never to drop an event. The canary write also goes through the ledger, so its echo is dropped and still counts as an arrival.
 **Other assumptions**
 
 - Webhooks give at-least-once delivery, retry on non-2xx, and keep the same `eventId` on redelivery. If `eventId` changes, the content hash is the only duplicate check.
@@ -184,7 +182,7 @@ The raw offset samples are not stored. They sit in an in-memory ring covering 10
    - `apply_sf_field` also locks that record's `field_state` rows `FOR UPDATE`, the same lock a portal save takes, so an inbound apply and a portal save cannot race on a field.
    - A crash rolls the transaction back and the row is pending again, with no lease to expire.
 4. Apply per field. The worker calls `apply_sf_field`, owned by `sf_apply_owner`, which can delete from `outbox` but never insert. It runs in the claim transaction.
-   - Echo check: a match on `push_ledger` (record, field, value hash) marks the row `dropped_echo` and stops. An event with `changedBy` equal to the integration user and no ledger match is applied normally and flagged in the log, because it may be a real change by another automation on that account. This cannot loop, since a Salesforce-sourced apply never enqueues a push.
+   - Echo check: a match on `push_ledger` (record, field, value hash) is the only echo test. A matching event is marked `dropped_echo` and stops there. An event with no ledger match is never dropped on who sent it. If it comes from the integration user it is applied normally and flagged in the log, because it may be a real change by another automation on that account. If it is a late echo whose ledger row has aged out, its time is not newer than what we hold, so it is a no-op or goes to history only. This cannot loop, since a Salesforce-sourced apply never enqueues a push.
    - First sight of a record creates `record`, the typed row and its `field_state` rows. A contact whose parent is unknown is parked (see step 5).
    - `changedFields` is split per field. Each field is compared only with its own `field_state`, so a stale city does not block a newer phone in the same event. The Salesforce time is converted with the offset: `Ts_adj = occurredAt - O`.
    - Equal value: no change and no history row.
