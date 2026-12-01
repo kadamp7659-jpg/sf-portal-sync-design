@@ -290,4 +290,39 @@ What stays in history: every edit from both sides is kept in `field_history` wit
 
 Both orderings end with Delhi in both systems. In the first, if the sender had already claimed the row, its compare-and-set fails. Salesforce then holds Gurugram, and the repair path sends Delhi because it differs from `sf_value`.
 
+## 8. Duplicate and out-of-order webhooks
+
+**Duplicate webhook**
+- Layer one: `inbox_dedupe` has a unique `event_id` and a unique `content_hash`, the latter over record id, `occurred_at`, `changed_by` and the canonicalized `changed_fields`. It is a separate table because unique keys cannot span the daily `inbox` partitions. The endpoint inserts the dedupe row and the inbox row in one transaction. A conflict on either means a duplicate, so we return 200 and store nothing new. Dedupe rows are kept 7 days.
+- Layer two, for a redelivery with a new `eventId` that the hash also misses: apply is idempotent. An equal value is a no-op with no history row and no push, and an incoming time at or below the field's stored time goes to history only.
+- Two real edits with the same millisecond, fields and values are the same change in effect, so collapsing them loses nothing.
+
+**Older webhook after a newer one**
+- Each field in `changedFields` is compared only with that field's `field_state`. Events can apply in any order, so there is no per-record ordering and a dead event blocks nothing. Workers still take a per-record advisory lock so two applies never interleave.
+- If the stored value is Salesforce-sourced, the later `occurredAt` wins and the older event goes to `field_history` only. If it is portal-sourced, the conflict rule in section 7 applies.
+- Other fields in the same webhook are unaffected. A stale city goes to history while a newer phone applies.
+- An older value never replaces a newer one, so no outbox row is cancelled or created by it.
+
+**Same-source ordering:** two Salesforce events for one field are compared on the raw `occurredAt`, stored in `field_state.sf_occurred_at` and set only by `apply_sf_field`, so the offset never affects them. Cross-source comparisons use `Ts_adj = occurredAt - O`.
+
+## 9. The rule that stops a loop
+
+**Structural rule**
+A Salesforce-sourced apply never enqueues a push. `apply_sf_field` is owned by `sf_apply_owner`, which has DELETE on `outbox` but no INSERT or UPDATE, and nothing on `repair_outbox`. The only function that can insert into `outbox` is `apply_portal_field`, which runs only on a portal save. This is enforced by privileges and checked by the catalog test, not by code review. An equal incoming value is a no-op, with no history row and no push.
+
+**Echo test**
+- The push ledger match is the only echo test. Before every call, `sender` writes a `push_ledger` row per field (record, field, value hash), so even the echo of a timed-out call matches. The canary goes through it too. A match marks the inbox row `dropped_echo`, and nothing else changes.
+- This also covers the stale echo: our push of value A arriving after a newer portal edit B is consumed by the ledger, not applied over B.
+- An event from the integration user with no ledger match is applied normally through the usual per-field rules and flagged in the log. It may be a real change by another automation on that account. It cannot loop, because applying it enqueues nothing.
+- A late echo whose ledger row has aged out (kept 48 hours) is harmless. If its value equals what we hold it is a no-op. If a newer value exists, its time is not newer, so it goes to history only.
+
+**Never pushing Salesforce's value back**
+When Salesforce wins a field, `apply_sf_field` increments `version`, sets `pushed_version = version` and `sync_state = 'ok'`, and deletes the pending outbox row. The sender also sends only fields with `source = 'portal'` and `version > pushed_version`, so a Salesforce-won field is never sent even if a row survives.
+
+**The one bounded path that does send**
+The repair path, which runs when a stale in-flight push lands after a Salesforce win. It is one `repair_outbox` row per stale push, it sends only if the current value differs from `sf_value`, its own echo matches the ledger, and it stops after 3 attempts with an alert. So it cannot cycle.
+
+**Cost:** a real sales edit to the same value we just pushed matches the ledger and is dropped. The value is identical, so only that user's history row is lost.
+
+
 
