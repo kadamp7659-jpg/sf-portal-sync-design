@@ -325,4 +325,65 @@ The repair path, which runs when a stale in-flight push lands after a Salesforce
 **Cost:** a real sales edit to the same value we just pushed matches the ledger and is dropped. The value is identical, so only that user's history row is lost.
 
 
+## 10. The 6-hour Salesforce outage
 
+**On disk**
+- `outbox`: one pointer row per record and field, with no values. The sender reads the current value at send time, so a restart loses nothing and a stale value cannot be sent. A new record's `__create__` row is also here.
+- `field_state` with `version > pushed_version` for every field the portal changed, and the `customer` and `contact` tables holding the current values.
+- `push_ledger` rows for calls in flight when Salesforce went down, kept 48 hours, so late echoes still match.
+- `repair_outbox` rows, `record_lease` rows (they expire after 15 s), and `sync_cursor.high_water` in Salesforce time, which marks where catch-up starts.
+- `offset_state` with a `confirmed_at` that is stale after 6 hours.
+
+**During the outage**
+- Portal saves keep succeeding, because the page never waits for Salesforce. Failed calls leave rows queued with a later `next_attempt_at`, and rows queued while Salesforce is unreachable form the backlog lane.
+- A create that timed out has `sf_create_state = 'unknown'` and gets a lookup before any resend.
+- Webhooks that never arrive are not lost silently: catch-up recovers them below.
+
+**Drain order**
+1. Catch-up first. Run changed-since from `sync_cursor`, starting 5 minutes before `high_water`, at 2,000 records per page, through the same limiter. Apply through `apply_sf_field` under the `catchup` role, so the cross-source rule runs for every field. A portal edit newer than the Salesforce modified time (outside the band) stays, and its pointer stays queued. Catch-up has only a record-level modified time, so that is what it writes into `sf_occurred_at` for the fields it changes, and a later webhook from inside the outage window goes to history only. Write a `history_gap` row for every record touched.
+2. The first pages also give offset samples, so 20 samples arrive before any backlog send, and a drift under 5 s is accepted right then.
+3. Then drain the backlog. Edits made after recovery go to the live lane and are sent first, so the 30 s target holds for new edits while the backlog drains. A newer edit to a backlog field promotes it to live.
+4. Before each send, the per-field rule runs again. A field that catch-up let Salesforce win has its outbox row already deleted, so no stale value goes out. Repairs follow the normal path.
+
+**Arithmetic**
+Assumptions: 40 edits/s at peak, 20 from the portal and 20 from Salesforce. Working budget 70 of the 100 requests/s. Outage 6 h = 21,600 s.
+
+- Missed Salesforce-originated edits: 20 x 21,600 = 432,000.
+- Catch-up pages, worst case every edit on a distinct record: 432,000 / 2,000 = 216 requests.
+- Spare capacity while live portal traffic continues: 70 - 20 = 50/s.
+- Catch-up time: 216 / 50 = 4.3 s, about 0.07 min. Applying 432,000 rows at an assumed 5,000/s is 432,000 / 5,000 = 86 s, about 1.4 min, and it overlaps the reads.
+- Outbound backlog, worst case with no coalescing: 20 x 21,600 = 432,000 calls.
+- Drain: 432,000 / 50 = 8,640 s = 144 min.
+- At the full cap the spare is 100 - 20 = 80/s: 432,000 / 80 = 5,400 s = 90 min. That is the floor, with no room for retries or 429s, so the plan is 144 min.
+- Total from recovery is about 144 min, since the reads finish in seconds. Coalescing helps little here, because 432,000 edits over 5M records are mostly distinct records.
+
+**Cost:** if Salesforce has no queryable field history, only the final value of each touched record is recovered, and the intermediate Salesforce edits are lost. The `history_gap` row marks the window.
+
+## 11. Three numbers to watch
+
+1. **Oldest pending inbox age** (`now - received_at` on pending `inbox` rows). Warn at 10 s, call someone at 20 s for 30 s running. Rule: ack-before-apply means a 200 only proves the event is stored, so this age is the proof apply keeps up. 20 s leaves 10 s of the 30 s target for Salesforce delivery and the page load.
+
+2. **Oldest live-lane outbox age** (`now - enqueued_at`), counted only while Salesforce is reachable (more than 50% of calls succeeded in the last 60 s). Warn at 10 s, call at 20 s for 30 s running. Rule: priority lanes and the 70/s limiter must keep live edits inside the target, so a breach with Salesforce up means the budget is exhausted or a lease is stuck. During a real outage a separate page on API failure rate applies, and the backlog is tracked by drain ETA `backlog / (70 - live rate)` against the planned 144 min, with no page.
+
+3. **Consecutive canary echo misses** (a dedicated record updated every 60 s, echo expected within 10 s, matched through `push_ledger`). Warn at 1 miss, call at 3 misses, 180 s (up to 190 s counting the echo wait). Counted only while the sender is alive (heartbeat in the last 30 s) and the API is succeeding (the same 50% gate). Rule: it is the only signal for lost webhooks, since the other two look healthy when Salesforce stops sending. On the page, run catch-up from `sync_cursor`. The 180 s detection time is accepted. The window is 3 times an assumed 60 s worst-case webhook lag episode, and the spacing exceeds the echo wait. It is tuned from measured lag after the first week, and the call rate (0.017 requests/s) is not the reason.
+
+Also paged, outside the three: any dead inbox row, pending attempts at 10 (warn at 3), a burst of 10 distinct records with new rejections in 5 minutes (warn at 5), a contact create older than 10 minutes whose parent has no `sf_id`, fewer than 2 future partitions, and an offset move over 5 s.
+
+
+## 12. What we leave out of this weekend's work
+
+- Deletes in either system: a record deleted on one side stays live on the other.
+- Intermediate Salesforce edits during an outage, if Salesforce has no queryable field history: the client cannot say who changed a field mid-outage.
+- Re-evaluating `offset_uncertain` decisions: a wrongly ordered near-tie stays wrong until someone fixes it by hand.
+- A warning to a second portal user, or to a finance user whose save loses a near-tie: the save returns success, the page then shows the other value, and nobody is told.
+- Rejected portal values: the portal keeps showing the rejected value flagged `sync_state = 'rejected'`, with no message and no automatic retry, so the two systems differ until someone edits it again. A daily list shows the open ones.
+- A rejected parent create: its contacts wait in the outbox, an alert fires at 10 minutes, and the fix is manual.
+- Duplicate-record cleanup when Salesforce has no external id: a timed-out create can leave two records, and we detect it but never merge.
+- A sales edit to the same value we just pushed is dropped as an echo: the value is identical, so only that user's history row is lost.
+- Salesforce owners with no portal user: the owner shows the Salesforce id and nothing reassigns it.
+- Backlog coalescing as a planning input: the 144 min stands, and savings from hot records are upside only.
+- A shared or quota-limited API cap: the design assumes a dedicated 100/s with no daily limit, so a shared org drains slower.
+- The initial 5M load: assumed done and mapped. If not, loading the portal from Salesforce takes about 17 minutes, and loading Salesforce from the portal takes about 28 hours at the 50/s spare budget, competing with live sync for the cap.
+- History archival: history is kept and partitioned with no archive tier or purge, and replay from `inbox_dead` is a manual job.
+- Silent loss of webhooks is detected in about 180 s, and a real clock step leaves cross-source decisions uncertain for about 2 minutes.
+- Real Salesforce load test, second region, visual UI and login screens: out of scope by the brief, so 429 behavior is tested against our fake CRM only.
