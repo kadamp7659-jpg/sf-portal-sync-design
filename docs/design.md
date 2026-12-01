@@ -137,7 +137,7 @@ Risk decides the order. The conflict rule comes first among the rules because ev
 - `field_state` holds metadata about that value: which source set it, when, and what Salesforce last confirmed.
 - `field_history` is an append-only log and is never read for the current value.
 - Only `apply_sf_field` and `apply_portal_field` (with `create_record` and `write_gap` under the same owners) write these tables.
-- Grants that matter: `sf_apply_owner` has SELECT and DELETE on `outbox` and no INSERT or UPDATE on `outbox` or `repair_outbox`. `portal_apply_owner` has INSERT and UPDATE on `outbox`. Only the sender writes `repair_outbox`. So the inbound path cannot enqueue a push, even if its code is wrong.
+- Grants that matter: `sf_apply_owner` has SELECT and DELETE on `outbox` and no INSERT or UPDATE on `outbox` or `repair_outbox`. `portal_apply_owner` has INSERT and UPDATE on `outbox`, and UPDATE on `field_state` limited to columns that exclude `sf_occurred_at`, which only `apply_sf_field` writes. Only the sender writes `repair_outbox`. So the inbound path cannot enqueue a push, even if its code is wrong.
 
 **Tables**
 
@@ -211,7 +211,7 @@ Catch-up uses the same `apply_sf_field` through the `catchup` role, so a record 
    - The page returns without waiting for Salesforce.
    - A save that loses a near-tie writes `lost_near_tie` to history only, so no outbox row exists.
 
-2. **Outbox row.** The same function upserts `(record_id, field)` into `outbox` in the live lane, and only `portal_apply_owner` can insert there. The row is a pointer and holds no value. A newer edit to the same field hits the unique key, and a backlog row is promoted to live and its backlog copy deleted. A new record gets a `__create__` row plus its field rows.
+2. **Outbox row.** The same function upserts `(record_id, field)` into `outbox` in the live lane, and only `portal_apply_owner` can insert there. The row is a pointer and holds no value. Rows queued while Salesforce is unreachable form the backlog lane, and a newer edit to the same field hits the unique key, so a backlog row is promoted to live and its backlog copy deleted. A new record gets a `__create__` row plus its field rows.
 
 3. **Claim and lease.** Role `sender`. It reads the live lane, then the backlog lane, by `next_attempt_at`. It takes `record_lease` with a 15 s expiry, above the 10 s call timeout, so one call per record is in flight. Skipped rows:
    - field rows of a record with no `sf_id` yet
