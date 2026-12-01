@@ -131,3 +131,45 @@ Risk decides the order. The conflict rule comes first among the rules because ev
 10. Outage drain. Priority lanes, the repair path for stale in-flight pushes, and the 144-minute arithmetic. It needs every step above. Component: `repair_outbox`.
 
 11. Monitoring. Three numbers with call thresholds, the canary, the dead-row and attempts alerts. It comes last because it observes everything, with metric hooks added as each step lands. Component: the canary record.
+
+## 4. The data we store
+
+**Who owns what**
+- The current value of a field lives only in the typed `customer` and `contact` tables.
+- `field_state` holds metadata about that value: which source set it, when, and what Salesforce last confirmed.
+- `field_history` is an append-only log and is never read for the current value.
+- Only `apply_sf_field` and `apply_portal_field` (with `create_record` and `write_gap` under the same owners) write these tables.
+- Grants that matter: `sf_apply_owner` has SELECT and DELETE on `outbox` and no INSERT or UPDATE on `outbox` or `repair_outbox`. `portal_apply_owner` has INSERT and UPDATE on `outbox`. Only the sender writes `repair_outbox`. So the inbound path cannot enqueue a push, even if its code is wrong.
+
+**Tables**
+
+| Table | Columns | Keys and indexes |
+|---|---|---|
+| `record` | record_id UUID, object_type, sf_id NULL, parent_record_id NULL, row_version, sf_create_state (none, pending, created, unknown), created_at | PK record_id; UNIQUE sf_id; index parent_record_id |
+| `customer` | record_id, name, status, owner | PK record_id |
+| `contact` | record_id, full_name, phone, email, city, owner (the customer link is `record.parent_record_id`) | PK record_id |
+| `field_state` | record_id, field, ts, source, actor, version, pushed_version, sf_value, last_event_id | PK (record_id, field); partial index WHERE source='portal' AND version > pushed_version |
+| `field_history` | history_id, recorded_at, record_id, field, old_value, new_value, ts, source, actor, event_id NULL, kind (edit, lost_near_tie, offset_uncertain, gap, system) | PK (history_id, recorded_at), which includes the partition column so it can be partitioned monthly; index (record_id, field, recorded_at DESC) |
+| `inbox` | event_id, received_at, record_id, object_type, occurred_at, changed_by, changed_fields, payload, status, attempts, next_attempt_at, blocked_on, processed_at | PK (event_id, received_at); daily partitions; partial index on next_attempt_at WHERE status='pending' |
+| `inbox_dedupe` | event_id, content_hash, received_at | PK event_id; UNIQUE content_hash; index received_at. Not partitioned, because a unique key cannot span partitions. Deleted in batches after 7 days |
+| `inbox_dead` | the inbox row plus the error | kept indefinitely |
+| `outbox` | record_id, field (`__create__` for a create), lane, enqueued_at, next_attempt_at, attempts, sent_version NULL | PK (record_id, field); index (lane, next_attempt_at) |
+| `repair_outbox` | stale_push_id, record_id, field, attempts, next_attempt_at | PK stale_push_id; UNIQUE (record_id, field) |
+| `push_ledger` | push_id, record_id, field, value_hash, status (prepared, sent, acked, failed), created_at | PK push_id; index (record_id, field, value_hash); daily partitions |
+| `record_lease` | record_id, owner, expires_at | PK record_id. The lease lasts 15 s, above the 10 s call timeout, so a crashed sender delays that record by at most 15 s |
+| `offset_state` | one row: O, confirmed_at, candidate O, candidate_since, uncertain | single row |
+| `offset_samples` | minute, median_offset, n, mad, min_rtt | PK minute |
+| `sync_cursor` | object_type, high_water (Salesforce time), last_success_at | PK object_type |
+| `user_map` | sf_user_id, portal user, email | PK sf_user_id; UNIQUE email |
+
+The raw offset samples are not stored. They sit in an in-memory ring covering 10 minutes, and only the per-minute rollup is written.
+
+**Sizes at 5M records, at the assumed rates**
+- `field_state`: about 22.5M rows (5M records at roughly 4.5 fields each).
+- `field_history`: about 3.5M rows a day at 40 edits/s with one field per edit, about 1.3B a year.
+- `inbox`: 72,000 rows an hour at 20/s, about 1.5 KB each, so 108 MB an hour. A 6-hour worker outage holds 432,000 rows, about 648 MB. Kept 7 days.
+- `inbox_dedupe`: one small row per inbox row, kept 7 days.
+- `outbox`: at most one row per record and field, with a worst-case backlog of 432,000 rows after a 6-hour outage.
+- `push_ledger`: kept 48 hours.
+- Offset sample ring: about 42,000 entries at 70 calls/s, around 1 MB.
+
