@@ -104,3 +104,30 @@ The only thing crossing from endpoint to worker is the `inbox` row, with its ded
 - Save an edit: `recordId`, `objectType`, `changedFields`. The actor comes from the authenticated session and the time is taken on the server after the row lock, so neither is accepted from the client.
 - Create a record: the portal mints the UUID, and the call returns once the rows and the outbox entry are committed, without waiting for Salesforce.
 - Reads come from the typed `customer` and `contact` tables only.
+
+
+## 3. Subproblems, in build order
+
+Risk decides the order. The conflict rule comes first among the rules because everything else depends on it. The Salesforce-id mapping, with its duplicate-create risk, is built once both the inbox and the outbox exist, because it touches both. Each component appears at the step whose subproblem needs it.
+
+1. Contract assumptions. Write down what we assume Salesforce does: external id, echo webhooks, changed-since, the `Date` header, 429 behavior, and encode each assumption in the fake CRM. These answers decide how hard steps 7 and 9 are, so they come before any design is fixed. Component: the fake CRM, with a fixed +20 s skew from day one.
+
+2. Data model. One typed source of truth per field, per-field metadata and append-only history, and an internal UUID minted at create. Every later rule keys on these. Components: the tables and the two apply functions with split owners.
+
+3. Conflict rule. The riskiest rule and the one everything depends on. Portal edits to the same record are ordered by the per-record version counter. Across systems, the later time wins per field, a 2 s near-tie band is resolved for Salesforce, and the band widens to 30 s when the offset is uncertain. It is a pure function with the offset stubbed, so the real estimator can wait. No new component.
+
+4. Inbox. Durable store before the 200, duplicates caught by `eventId` and content hash, per-field staleness so apply order stops mattering. Components: the webhook endpoint, `inbox`, `inbox_dedupe`.
+
+5. Loop prevention, inbound side. A Salesforce-sourced apply can never enqueue a push, enforced by privileges, with equal values as no-ops and the cancel rule on a win. It comes before the outbox so the guarantee exists before anything can be enqueued. Component: the role and grant set with its catalog test.
+
+6. Outbox and sender. Pointer rows, supersede, one call in flight per record, the rate limiter, the push ledger, durability across restarts. Components: `outbox`, `record_lease`, `push_ledger`, the sender loop.
+
+7. Salesforce-id mapping. A create that times out and is retried can duplicate a record, and a webhook can arrive before we store the id. It touches both the inbox and the outbox, so it is built once both paths exist, and before the drain, because an outage multiplies timed-out creates. Component: `record.sf_create_state` and the parent-first rule for contacts.
+
+8. Real offset estimation. Replaces the stub once real responses exist: sample correction, outlier rejection, the rule for accepting a step. Component: `offset_state`, the sample ring and the probe.
+
+9. Catch-up read path. Changed-since in pages, `history_gap` rows, fresh offset samples after an outage. It is a separate read path from the drain and must finish before it. Component: `sync_cursor`.
+
+10. Outage drain. Priority lanes, the repair path for stale in-flight pushes, and the 144-minute arithmetic. It needs every step above. Component: `repair_outbox`.
+
+11. Monitoring. Three numbers with call thresholds, the canary, the dead-row and attempts alerts. It comes last because it observes everything, with metric hooks added as each step lands. Component: the canary record.
