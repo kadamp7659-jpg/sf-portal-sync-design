@@ -136,3 +136,89 @@ Crash safety: the outbox row commits with field\_state, so a crash before the ca
 
 Scale: about 22.5M field\_state rows. field\_history grows about 3.5M rows a day, so it is partitioned monthly. Raw offset samples stay in memory, only per-minute rollups are stored.
 
+
+
+
+
+Conflict rule, duplicates, ordering, loops
+
+
+
+Per field, never per record. Different fields of one record never conflict, so both edits survive.
+
+
+
+Ordering inputs: portal edits are ordered by a per-record version counter taken under SELECT FOR UPDATE, plus a server timestamp Tp taken after the lock. Salesforce events use occurredAt. A counter is used for portal-to-portal order because a timestamp taken in a transaction is not monotonic.
+
+
+
+Cross-source rule: Salesforce time is converted to our clock, Ts\_adj = occurredAt - O, where O is the estimated clock offset. Band B = 2 s.
+
+\- Tp > Ts\_adj + B: portal wins and we push.
+
+\- Ts\_adj > Tp + B: Salesforce wins and any pending push for that field is cancelled.
+
+\- Inside the band: Salesforce wins, because it needs no outbound call, so no loop and no failure mode. The portal value stays in history as lost\_near\_tie.
+
+
+
+Offset O: samples come only from responses to our own API calls, never from webhook arrival. Add 0.5 s to correct Date header truncation. Discard samples with round trip over 500 ms, keep the lowest-RTT 20 percent, reject outliers beyond 3 MAD with a 1 s floor. A jump over 5 s becomes a candidate and is accepted after 20 samples spanning 2 minutes with MAD at or below 0.5 s. While uncertain, the band widens to 30 s, Salesforce wins inside it, and decisions are flagged offset\_uncertain.
+
+
+
+Duplicate webhook: dedupe by eventId in inbox\_dedupe, plus a content\_hash for redelivery with a new id. Duplicates are acked 200 and dropped. Apply is also idempotent: an equal value is a no-op.
+
+
+
+Out-of-order webhook: each field in changedFields is compared only with that field's stored ts. An older event goes to history and does not change the current value. Apply order does not matter.
+
+
+
+Sync loop, structural: the inbound function owner has no INSERT on outbox, so a Salesforce-sourced apply can never enqueue a push. An incoming value equal to the stored value is a no-op. Before each send we write the push to push\_ledger, and an inbound event matching a ledger entry (record, field, value hash) or carrying the integration user in changedBy is consumed as an echo and dropped.
+
+
+
+Stale push repair: if a push is in flight when Salesforce wins, our older value may land after Salesforce's edit. sf\_value is set to the value sent even when the compare-and-set fails, then one repair row is written to repair\_outbox, which only the sender can write. The repair sends the current value if it differs from sf\_value, is bounded to 3 attempts per field, and its echo matches the ledger.
+
+
+
+Queue ordering: outbox rows are pointers, and a field is in exactly one lane. A newer edit to the same field upserts the row and promotes it to the live lane, so priority lanes cannot reorder edits.
+
+
+
+Outage: 6 hours
+
+
+
+Assumptions: 40 edits/s at peak, 20/s from Salesforce and 20/s from the portal. Working budget is 70 of the 100 requests/s. Outage is 21,600 s.
+
+
+
+Catch-up reads (Salesforce-originated edits only):
+
+\- Missed edits: 20 x 21,600 = 432,000
+
+\- Pages at 2,000 records: 432,000 / 2,000 = 216 requests
+
+\- Spare capacity while live portal edits continue: 70 - 20 = 50/s
+
+\- Time: 216 / 50 = 4.3 s. Applying 432,000 rows at 5,000/s is 86 s.
+
+\- Cost: only the final value per field is recovered. Intermediate Salesforce edits during the outage are lost, and a history\_gap row records the window.
+
+
+
+Outbound drain (portal-originated):
+
+\- Backlog: 20 x 21,600 = 432,000 calls, worst case with no coalescing
+
+\- Budget for the backlog: 70 - 20 live = 50/s
+
+\- Drain: 432,000 / 50 = 8,640 s = 144 minutes
+
+\- At the full cap: 100 - 20 = 80/s gives 5,400 s = 90 minutes, which leaves no room for retries or 429s
+
+
+
+Order after an outage: catch-up reads first, then drain, so we never overwrite Salesforce edits we did not hear about. Live edits go first in the queue so the 30 s target holds while the backlog drains. Pending calls are rows in Postgres, so they survive a restart.
+
