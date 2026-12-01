@@ -198,3 +198,55 @@ The raw offset samples are not stored. They sit in an in-memory ring covering 10
    - Unknown record or missing parent: the row is parked with `blocked_on` and retried, without blocking other records. After 10 minutes we fetch the record by id (a get-by-id is an assumption).
 
 Catch-up uses the same `apply_sf_field` through the `catchup` role, so a record found by a changed-since read gets exactly the same rules.
+
+
+## 6. The outbound path, from a portal edit to a Salesforce call
+
+1. **Portal save.** Role `portal_api` calls `apply_portal_field` (owner `portal_apply_owner`), or `create_record` for a new record. One transaction does the following:
+   - Locks the field's `field_state` row, takes a server timestamp after the lock, and increments that field's `version` by 1. `apply_sf_field` also increments the field's `version` on every Salesforce change it applies, so one per-field version orders changes from both sides, and setting `pushed_version = version` on a Salesforce win stays consistent. Portal edits to the same field are ordered by this version. The timestamp is used only for display and for comparison with Salesforce edits.
+   - Sets `sync_state = 'ok'` on every save.
+   - Runs the conflict rule against the stored Salesforce time. The portal wins only if `Tp > Ts_adj + B`.
+   - Writes the typed column, `field_state` (source portal, `pushed_version` unchanged) and a `field_history` edit.
+   - On any save to a record with `sf_create_state = 'none'` and no `__create__` row in `outbox`, it also enqueues `__create__`. This covers a save that resets a rejected field and a save to a still-`ok` field after a rejected create. A resent create carries only fields with `sync_state = 'ok'`. Nothing retries automatically, so only a user save triggers another attempt.
+   - The page returns without waiting for Salesforce.
+   - A save that loses a near-tie writes `lost_near_tie` to history only, so no outbox row exists.
+
+2. **Outbox row.** The same function upserts `(record_id, field)` into `outbox` in the live lane, and only `portal_apply_owner` can insert there. The row is a pointer and holds no value. A newer edit to the same field hits the unique key, and a backlog row is promoted to live and its backlog copy deleted. A new record gets a `__create__` row plus its field rows.
+
+3. **Claim and lease.** Role `sender`. It reads the live lane, then the backlog lane, by `next_attempt_at`. It takes `record_lease` with a 15 s expiry, above the 10 s call timeout, so one call per record is in flight. Skipped rows:
+   - field rows of a record with no `sf_id` yet
+   - a contact's `__create__` whose parent has no `sf_id`
+
+   Every call, including reads, offset probes, the canary and retries, goes through one 70/s limiter.
+
+4. **Building the call.** The sender reads the current value and `version` from the typed table and `field_state` at send time, never from the outbox.
+   - An update carries the fields where `source = 'portal'`, `version > pushed_version` and `sync_state = 'ok'`. One call carries all dirty fields of the record, and each field's sent version is stored in `outbox.sent_version`.
+   - A create carries every field with `sync_state = 'ok'`, so a resent create after a rejection omits fields still rejected. The customer reference of a contact comes from the parent's `sf_id`. The sender sets `sf_create_state = 'pending'` before the call and holds the per-field versions in memory for its duration.
+   - A pointer row with no dirty field is deleted.
+
+5. **Push ledger.** Before the call, `sender` inserts one `push_ledger` row per field (record, field, value hash) as `prepared`, then `sent`. The row exists before the call, so the echo of a timed-out call still matches. The canary goes through the ledger too.
+
+6. **The call.** HTTPS create or update with a 10 s timeout. The response `Date` header goes into the offset sample ring with the 0.5 s truncation correction.
+
+7. **Success.** Ledger rows become `acked`, and the lease is released. For each field the sender does the following:
+   - Sets `sf_value` to the value sent, unconditionally, so a repair compares against what Salesforce actually holds.
+   - Sets `pushed_version` by compare-and-set against the version sent.
+   - Deletes that field's outbox row only if the compare-and-set succeeded.
+   - For a create, sets `sf_id` and `sf_create_state = 'created'`. Field rows that are now fully pushed delete themselves under the rule in step 4.
+
+   If the compare-and-set fails, the field's version moved on and the outbox row is left alone:
+   - If Salesforce won, `apply_sf_field` already deleted the row. The sender inserts one `repair_outbox` row, unique per stale push. The repair sends the current value if it differs from `sf_value`, up to 3 attempts, then an alert.
+   - If a newer portal edit landed, the row stays and goes out as the next update.
+
+8. **Errors.**
+   - **429:** the sender honors `Retry-After`, lowers the limiter, marks the ledger row `failed`, and leaves the row queued with a later `next_attempt_at`. Retries count against the cap.
+   - **Timeout or network error on an update:** the row stays and the resend uses the current value, which is harmless. A dead sender's lease expires within 15 s.
+   - **Timeout, or a crash, on a create:** `sf_create_state` is `unknown` or still `pending`, and a lookup by external id (an assumption) runs before any resend. Without an external id, a duplicate Salesforce record is possible and we can only detect it.
+   - **Rejection (validation, picklist):** the ledger row is `failed` and a `system` row goes to `field_history`. For each rejected field the sender runs `UPDATE field_state SET sync_state = 'rejected' WHERE version = sent_version` and deletes that outbox row only if the update matched. If a newer portal edit landed during the call, the version differs, nothing is flagged, and the newer value goes out normally. The rejected value keeps showing in the portal, and the sender has no write path to the typed table. Nothing retries automatically. Only a new portal edit, which resets the flag in `apply_portal_field`, triggers another attempt.
+   - **Rejected create:** the same rule applies to every field at the versions sent, the `__create__` row is deleted, and `sf_create_state` stays `none`. Contacts of a rejected parent keep waiting in the outbox.
+   - **Salesforce unreachable:** calls accumulate as outbox rows on disk, which survive restarts. The outage section covers the drain.
+
+**Alerts for this path**
+- Page when 10 distinct records get a new rejection within 5 minutes (warn at 5). Rejections are assumed to be single user typos, a few a day. A systemic cause, such as a changed Salesforce validation rule or picklist, or a format bug of ours, rejects every edit to that field and reaches 10 within minutes even at the quiet rate. Tune the number after the first week.
+- A daily list, not a page, of open fields with `sync_state = 'rejected'`. A field stays rejected until someone edits it, so a standing alert would page forever.
+- Alert on any contact `__create__` row older than 10 minutes whose parent has no `sf_id`.
