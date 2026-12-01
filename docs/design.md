@@ -250,3 +250,44 @@ Catch-up uses the same `apply_sf_field` through the `catchup` role, so a record 
 - Page when 10 distinct records get a new rejection within 5 minutes (warn at 5). Rejections are assumed to be single user typos, a few a day. A systemic cause, such as a changed Salesforce validation rule or picklist, or a format bug of ours, rejects every edit to that field and reaches 10 within minutes even at the quiet rate. Tune the number after the first week.
 - A daily list, not a page, of open fields with `sync_state = 'rejected'`. A field stays rejected until someone edits it, so a standing alert would page forever.
 - Alert on any contact `__create__` row older than 10 minutes whose parent has no `sf_id`.
+
+
+## 7. The rule when both sides change the same record
+
+The rule is applied per field. Each field is compared only with its own `field_state` row, so one record can take changes from both sides at once.
+
+**Case 1: different fields of one record**
+No conflict. Each field is decided on its own, so both edits survive. A webhook carrying phone and city is split per field, so an old city goes to `field_history` while a newer phone applies. The outbox sends only the fields the portal won, so a push never overwrites a field Salesforce changed.
+
+**Case 2: the same field on opposite sides**
+What decides the current value:
+- On a webhook: `occurredAt`, converted to our clock as `Ts_adj = occurredAt - O`.
+- On a portal save: the server timestamp `Tp`, taken after the row lock is held and stored in `field_state.ts`.
+
+The comparison, with B = 2 s:
+- `Tp > Ts_adj + B`: the portal wins and the field is queued for a push.
+- `Ts_adj > Tp + B`: Salesforce wins and any pending outbox row for that field is deleted.
+- `|Tp - Ts_adj| <= B`: a near-tie, and Salesforce wins. It needs no outbound call and no push that can fail, and the other side already holds the value, so the two stores converge at once.
+
+A portal edit 25 s newer than a Salesforce edit wins. The band is only for near-ties.
+
+When the offset is uncertain (stale `confirmed_at`, a pending candidate, cold start), the band widens to 30 s and Salesforce wins inside it. Outside it the later time still wins. These decisions are flagged `offset_uncertain` and are listed for manual review, not re-evaluated automatically.
+
+What stays in history: every edit from both sides is kept in `field_history` with its actor and time. The loser of a near-tie is kept as `lost_near_tie`. A stale Salesforce event that loses to a later portal value is kept as history only. Nobody is told when their near-tie edit loses.
+
+**Case 3: the same field on the same side**
+- Two portal users: both saves run under the row lock and are ordered by the per-field `version`. The later save wins and both stay in history, with no warning to the earlier user.
+- Two Salesforce edits: ordered by `occurredAt`. Both come from one clock, so skew does not matter. An older event arriving after a newer one goes to history only, and an equal value is a no-op.
+
+**Worked example** (O = +20 s, B = 2 s, current city Noida with `ts` 11:31:00)
+
+| Step | Portal first, then webhook | Webhook first, then portal |
+|---|---|---|
+| Event 1 | Finance saves Gurugram, `Tp` 11:35:00.4. It beats 11:31:00, so the typed column, `field_state` and one outbox row are written. | Webhook says city Delhi, `occurredAt` 11:35:20.9, so `Ts_adj` 11:35:00.9. It beats 11:31:00 and applies. |
+| Event 2 | The same Delhi webhook arrives. The gap is 0.5 s, inside B, so Salesforce wins. | Finance saves Gurugram, `Tp` 11:35:01.3. The gap is 0.4 s, inside B, so Salesforce wins. |
+| Rows | Delhi becomes current. The outbox row for (R1, city) is deleted. Gurugram goes to history as `lost_near_tie`. | `field_state` is unchanged and no outbox row is written. Gurugram goes to history as `lost_near_tie`. |
+| Calls | None, unless the sender already had Gurugram in flight. | None. |
+
+Both orderings end with Delhi in both systems. In the first, if the sender had already claimed the row, its compare-and-set fails. Salesforce then holds Gurugram, and the repair path sends Delhi because it differs from `sf_value`.
+
+
