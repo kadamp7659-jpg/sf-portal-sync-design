@@ -173,3 +173,30 @@ The raw offset samples are not stored. They sit in an in-memory ring covering 10
 - `push_ledger`: kept 48 hours.
 - Offset sample ring: about 42,000 entries at 70 calls/s, around 1 MB.
 
+
+## 5. The inbound path, from webhook to database
+
+1. Receive and verify. Role `webhook_endpoint`. Check the signature or mTLS (an assumption) and the payload shape: `eventId`, `recordId`, `objectType`, `occurredAt`, `changedBy`, `changedFields`. A bad signature or shape gets a 4xx and nothing is stored.
+2. Store and ack. Same role, which has INSERT only on `inbox` and `inbox_dedupe`. One transaction inserts both rows. A conflict on `event_id` or `content_hash` means a duplicate, so we return 200 and store nothing new. After a successful commit we return 200 without applying anything. If the insert fails we return 5xx so Salesforce retries.
+3. Claim. Role `inbound_worker`. Inside one transaction:
+   - `SELECT ... FROM inbox WHERE status='pending' AND next_attempt_at <= now() ORDER BY received_at FOR UPDATE SKIP LOCKED`.
+   - Take `pg_try_advisory_xact_lock(hash(record_id))`. If another worker holds it, skip the row and take the next.
+   - `apply_sf_field` also locks that record's `field_state` rows `FOR UPDATE`, the same lock a portal save takes, so an inbound apply and a portal save cannot race on a field.
+   - A crash rolls the transaction back and the row is pending again, with no lease to expire.
+4. Apply per field. The worker calls `apply_sf_field`, owned by `sf_apply_owner`, which can delete from `outbox` but never insert. It runs in the claim transaction.
+   - Echo check: a match on `push_ledger` (record, field, value hash) marks the row `dropped_echo` and stops. An event with `changedBy` equal to the integration user and no ledger match is applied normally and flagged in the log, because it may be a real change by another automation on that account. This cannot loop, since a Salesforce-sourced apply never enqueues a push.
+   - First sight of a record creates `record`, the typed row and its `field_state` rows. A contact whose parent is unknown is parked (see step 5).
+   - `changedFields` is split per field. Each field is compared only with its own `field_state`, so a stale city does not block a newer phone in the same event. The Salesforce time is converted with the offset: `Ts_adj = occurredAt - O`.
+   - Equal value: no change and no history row.
+   - Same source: the later `occurredAt` wins, and an older one goes to `field_history` only.
+   - Salesforce against a portal value: later time wins, with the 2 s near-tie band going to Salesforce, and the 30 s band with an `offset_uncertain` flag while the offset is uncertain.
+   - Salesforce wins: write the typed column, update `field_state` (source sf, `ts`, `version`, `pushed_version = version`, `sf_value`), append the edit to `field_history` with the losing value as `lost_near_tie` when it was a tie, and `DELETE` the `outbox` row for that record and field.
+   - Portal wins: history only, and the portal's pending push is unaffected.
+   - Stale event: history only, and nothing else changes.
+   - Mark the inbox row `applied`. The function never enqueues a push.
+5. Errors.
+   - Transient (connection loss, deadlock): `attempts` rises, `next_attempt_at` backs off, and the row retries forever and never goes dead. Warn when attempts reach 3 and page at 10.
+   - Permanent (malformed payload, unknown object type, constraint violation): the row goes dead after 3 attempts, or on the first if schema validation fails. It is copied to `inbox_dead` and pages. It does not block later events, since apply order does not matter per field.
+   - Unknown record or missing parent: the row is parked with `blocked_on` and retried, without blocking other records. After 10 minutes we fetch the record by id (a get-by-id is an assumption).
+
+Catch-up uses the same `apply_sf_field` through the `catchup` role, so a record found by a changed-since read gets exactly the same rules.
