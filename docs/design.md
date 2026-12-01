@@ -31,7 +31,7 @@
 
 - Webhooks give at-least-once delivery, retry on non-2xx, and keep the same `eventId` on redelivery. If `eventId` changes, the content hash is the only duplicate check.
 - Webhooks are authenticated by signature or mTLS. Without it, we fall back to an IP allowlist and a replay window, and spoofing becomes a risk.
-- A portal edit's time is a server timestamp taken after the row lock is held, and its actor is the authenticated user. Ordering between portal edits to the same record is by the per-record version counter, not by the timestamp. The timestamp is used only for display and for cross-system comparison with Salesforce edits. If the client supplied edit times, we would have to defend against tampering and skew.
+- A portal edit's time is a server timestamp taken after the row lock is held, and its actor is the authenticated user. Ordering between portal edits to the same field is by the per-field version counter, not by the timestamp. The timestamp is used only for display and for cross-system comparison with Salesforce edits. If the client supplied edit times, we would have to defend against tampering and skew.
 - Two portal users on the same field: last save wins, both are kept in history, and nobody is warned. A conflict warning needs a 409 path on the existing version counter.
 - Our write responses carry a server time we use only as an offset sample, with a 0.5 s truncation correction for the 1 s `Date` header. If the echo's `occurredAt` is the write time, it gives a tighter sample and B can drop to 1 s.
 - A get-by-id call exists. It is used to fetch a missing parent and to look up a record after a timed-out create.
@@ -41,7 +41,7 @@
 - All six fields are two-way. If one side owns a field, that field skips conflict handling.
 - The initial load of 5M records is assumed done and mapped. If not, loading the portal from Salesforce takes about 17 minutes (2,500 page reads of 2,000 records, bound by applying 5,000,000 rows at an assumed 5,000/s). Loading Salesforce from the portal takes about 28 hours at the 50/s spare budget with live traffic continuing (5,000,000 / 50 = 100,000 s), and competes with live sync for the cap.
 - History is kept indefinitely and partitioned monthly. A retention window would let us archive.
-- Salesforce accepts the portal's values. A rejected value stays in history and the portal shows what Salesforce holds.
+- Salesforce accepts the portal's values. A rejected value stays showing in the portal, flagged `sync_state = 'rejected'`, and is not retried. The two systems differ on that field until a new portal edit or a Salesforce change replaces the value. If the portal had to show Salesforce's value instead, a third writer with its own owner would be needed.
 - The client approves a dedicated canary record in Salesforce. Without it, silence detection is weaker.
 
 ## 2. Systems, who calls whom, boundary, interfaces
@@ -79,7 +79,7 @@ Two services, built from one repo and one image with a run-mode flag. A single s
 
 - Webhook endpoint: verifies the signature and shape, inserts into `inbox` and `inbox_dedupe` in one transaction, then returns 200. It never applies anything.
 - Sync worker: an inbound loop that applies inbox rows through `apply_sf_field`, and a sender loop that drains `outbox` and `repair_outbox` and runs catch-up. The two loops use separate database roles.
-- No application role writes `customer`, `contact`, or the values and history in `field_state` and `field_history` directly. The only writers are `apply_sf_field` and `apply_portal_field` (with `create_record` and `write_gap` under the same owners). The sender keeps column-level grants for push bookkeeping only (`pushed_version`, `sf_value`, `sf_id`, `sf_create_state`, system history rows), which never change a field's value.
+- No application role writes `customer`, `contact`, or the values and history in `field_state` and `field_history` directly. The only writers are `apply_sf_field` and `apply_portal_field` (with `create_record` and `write_gap` under the same owners). The sender keeps column-level grants for push bookkeeping only (`pushed_version`, `sf_value`, `sync_state`, `sf_id`, `sf_create_state`, system history rows), which never change a field's value.
 
 The only thing crossing from endpoint to worker is the `inbox` row, with its dedupe row written in the same transaction. The endpoint keeps acking while the worker is down, so the lag alert on oldest pending age is what exposes a stopped worker.
 
@@ -112,7 +112,7 @@ Risk decides the order. The conflict rule comes first among the rules because ev
 
 2. Data model. One typed source of truth per field, per-field metadata and append-only history, and an internal UUID minted at create. Every later rule keys on these. Components: the tables and the two apply functions with split owners.
 
-3. Conflict rule. The riskiest rule and the one everything depends on. Portal edits to the same record are ordered by the per-record version counter. Across systems, the later time wins per field, a 2 s near-tie band is resolved for Salesforce, and the band widens to 30 s when the offset is uncertain. It is a pure function with the offset stubbed, so the real estimator can wait. No new component.
+3. Conflict rule. The riskiest rule and the one everything depends on. Portal edits to the same field are ordered by the per-field version counter. Across systems, the later time wins per field, a 2 s near-tie band is resolved for Salesforce, and the band widens to 30 s when the offset is uncertain. It is a pure function with the offset stubbed, so the real estimator can wait. No new component.
 
 4. Inbox. Durable store before the 200, duplicates caught by `eventId` and content hash, per-field staleness so apply order stops mattering. Components: the webhook endpoint, `inbox`, `inbox_dedupe`.
 
@@ -143,10 +143,10 @@ Risk decides the order. The conflict rule comes first among the rules because ev
 
 | Table | Columns | Keys and indexes |
 |---|---|---|
-| `record` | record_id UUID, object_type, sf_id NULL, parent_record_id NULL, row_version, sf_create_state (none, pending, created, unknown), created_at | PK record_id; UNIQUE sf_id; index parent_record_id |
+| `record` | record_id UUID, object_type, sf_id NULL, parent_record_id NULL, sf_create_state (none, pending, created, unknown), created_at | PK record_id; UNIQUE sf_id; index parent_record_id |
 | `customer` | record_id, name, status, owner | PK record_id |
 | `contact` | record_id, full_name, phone, email, city, owner (the customer link is `record.parent_record_id`) | PK record_id |
-| `field_state` | record_id, field, ts, source, actor, version, pushed_version, sf_value, last_event_id | PK (record_id, field); partial index WHERE source='portal' AND version > pushed_version |
+| `field_state` | record_id, field, ts, source, actor, version (per field, incremented on every applied change from either side), pushed_version, sync_state (ok, rejected), sf_value, last_event_id | PK (record_id, field); partial index (record_id, field) WHERE source='portal' AND version > pushed_version AND sync_state='ok' |
 | `field_history` | history_id, recorded_at, record_id, field, old_value, new_value, ts, source, actor, event_id NULL, kind (edit, lost_near_tie, offset_uncertain, gap, system) | PK (history_id, recorded_at), which includes the partition column so it can be partitioned monthly; index (record_id, field, recorded_at DESC) |
 | `inbox` | event_id, received_at, record_id, object_type, occurred_at, changed_by, changed_fields, payload, status, attempts, next_attempt_at, blocked_on, processed_at | PK (event_id, received_at); daily partitions; partial index on next_attempt_at WHERE status='pending' |
 | `inbox_dedupe` | event_id, content_hash, received_at | PK event_id; UNIQUE content_hash; index received_at. Not partitioned, because a unique key cannot span partitions. Deleted in batches after 7 days |
@@ -188,7 +188,7 @@ The raw offset samples are not stored. They sit in an in-memory ring covering 10
    - Equal value: no change and no history row.
    - Same source: the later `occurredAt` wins, and an older one goes to `field_history` only.
    - Salesforce against a portal value: later time wins, with the 2 s near-tie band going to Salesforce, and the 30 s band with an `offset_uncertain` flag while the offset is uncertain.
-   - Salesforce wins: write the typed column, update `field_state` (source sf, `ts`, `version`, `pushed_version = version`, `sf_value`), append the edit to `field_history` with the losing value as `lost_near_tie` when it was a tie, and `DELETE` the `outbox` row for that record and field.
+   - Salesforce wins: write the typed column, update `field_state` (source sf, `ts`, `version` incremented, `pushed_version = version`, `sync_state = 'ok'`, `sf_value`), append the edit to `field_history` with the losing value as `lost_near_tie` when it was a tie, and `DELETE` the `outbox` row for that record and field. 
    - Portal wins: history only, and the portal's pending push is unaffected.
    - Stale event: history only, and nothing else changes.
    - Mark the inbox row `applied`. The function never enqueues a push.
